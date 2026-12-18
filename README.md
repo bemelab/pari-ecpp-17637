@@ -171,6 +171,7 @@ which also works).
 ## Layout
 
 ```
+CLAUDE.md          context and setup procedure for Claude Code
 data/N_17637.txt   the number (LF line ending)
 patches/           the PARI patch
 gp/ecpp.gp         stage(), resume(), verify_full() ; gp/auto.gp  batch driver
