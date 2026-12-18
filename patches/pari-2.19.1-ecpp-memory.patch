@@ -1,0 +1,136 @@
+--- a/src/basemath/ecpp.c
++++ b/src/basemath/ecpp.c
+@@ -1007,12 +1007,27 @@
+ }
+ static long
+ tunevec_tdivbd(long expiN, GEN param) { return uel(tunevec(expiN, param), 3); }
++/* Upper bound for the number of cardinalities factored in one batch.
++ * Above 10000 bits the rule below gives t = expiN (58586 cards for a
++ * 58586-bit N): collecting them needs tens of GB of stack and hours per
++ * step. The environment variable PARI_ECPP_BATCH overrides the default
++ * bound; 0 restores the original rule. Read in the main thread only. */
++#define ECPP_BATCH_MAX 4096
++static long
++ecpp_batch_max(void)
++{
++  char *s = os_getenv("PARI_ECPP_BATCH");
++  long m = s? atol(s): ECPP_BATCH_MAX;
++  return m < 0? 0: m;
++}
++
+ static long
+ tunevec_batchsize(long expiN, GEN param)
+ {
+-  long t, b = 28 - tunevec_tdivbd(expiN, param);
+-  if (b < 0) return expiN;
+-  t = expiN >> b; return t < 1? 1: t;
++  long t, m = ecpp_batch_max(), b = 28 - tunevec_tdivbd(expiN, param);
++  t = (b < 0)? expiN: (expiN >> b);
++  if (t < 1) t = 1;
++  return (m && t > m)? m: t;
+ }
+ 
+ static GEN
+@@ -1046,6 +1061,30 @@
+   GEN NDmqg = mkcol6(N, Dinfo, gel(Dmq,2), gel(Dmq,3), g, sq);
+   return mkvec2(NDmqg, z);
+ }
++
++/* Garbage collection in N_downrun. Without it every failed Cornacchia
++ * attempt, every round and every level of the downrun leaves its garbage
++ * on the stack until the whole downrun returns. In Phase I the stack is
++ * collected each time this many bytes were allocated since the last
++ * collection (measured from the last collection, so that a large batch
++ * of live cards cannot make it run at every discriminant). */
++#define ECPP_GC_BYTES (256UL << 20)
++
++/* Phase I: keep sqrtlist and the cards collected so far. Dmbatch is a
++ * growarray with room for maxlen entries; gc_all only copies its used part,
++ * so it is rebuilt with full capacity. */
++static void
++ecpp_gc_phase1(pari_sp av, GEN *sqrtlist, GEN *Dmbatch, long maxlen)
++{
++  GEN B = *Dmbatch, B2;
++  long k, l;
++  (void)gc_all(av, 2, sqrtlist, &B);
++  l = lg(B);
++  B2 = vectrunc_init(maxlen);
++  for (k = 1; k < l; k++) vectrunc_append(B2, gel(B,k));
++  *Dmbatch = B2;
++}
++
+ /* expi(N) > 64. Return [ NDmqg, N_downrun(q) ]; NDmqg is a vector of the form
+  * [N,D,m,q,g,sqrt]. For successive D, find a square root of D mod N (g is a
+  * quadratic nonresidue), solve U^2 + |D|V^2 = 4N, then find candidates for m.
+@@ -1056,6 +1095,7 @@
+ N_downrun(GEN N, GEN param, GEN worker, GEN *X0, long *depth, long persevere, long stopat)
+ {
+   pari_timer T, ti;
++  pari_sp av, avgc;
+   long lgdisclist, lprimelist, nbsqrt = 0, t, i, j, expiN = expi(N);
+   long persevere_next = 0, FAIL = 0;
+   ulong maxpcdg;
+@@ -1073,9 +1113,7 @@
+   /* Precomputation for taking square roots, g needed for Fp_sqrt_i */
+   g = Fp_2gener(N); if (!g) return gen_0; /* Composite if this happens. */
+ 
+-  /* Initialize sqrtlist for this N. */
+   lprimelist = lg(primelist);
+-  sqrtlist = zerovec(lprimelist-1);
+ 
+   /* A2: Check (p*|N) = 1 for all p */
+   dbg_mode() timer_start(&ti);
+@@ -1103,9 +1141,11 @@
+     err_printf(ANSI_BRIGHT_CYAN "\n%c %3d | %4ld bits%c "
+                ANSI_RESET, o, *depth, expiN, c);
+   }
+-  /* Initialize Dmbatch, populated with candidate cardinalities in Phase I
+-   * (until #Dmbatch >= t); its elements will be factored on Phase II */
+-  Dmbatch = vectrunc_init(t+7);
++  /* Everything allocated below av is garbage collected; only sqrtlist,
++   * Dmbatch (Phase I) and Dmqlist (before going down) are kept. */
++  av = avma;
++  /* Initialize sqrtlist for this N. */
++  sqrtlist = zerovec(lprimelist-1);
+ 
+   /* Number of cardinalities so far; should always be equal to lg(Dmbatch)-1. */
+   /* i determines which discriminant we are considering. */
+@@ -1116,8 +1156,12 @@
+     long lgDmqlist, last_i = i, numcard = 0; /* #Dmbatch */
+     GEN Dmqlist;
+ 
+-    /* Dmbatch begins "empty", but keep the allocated memory. */
+-    setlg(Dmbatch, 1);
++    /* Free the previous round, keep the square roots computed so far. */
++    sqrtlist = gc_GEN(av, sqrtlist);
++    /* Dmbatch, populated with candidate cardinalities in Phase I
++     * (until #Dmbatch >= t); its elements will be factored on Phase II */
++    Dmbatch = vectrunc_init(t+7);
++    avgc = avma;
+ 
+     /* PHASE I: Go through the D's and search for candidate m's.
+      * Fill up Dmbatch until there are at least t elements. */
+@@ -1130,6 +1174,11 @@
+       if (n < 0) return gen_0;
+       last_i = i++;
+       numcard += n; if (numcard >= t) break;
++      if ((ulong)(avgc - avma) > ECPP_GC_BYTES)
++      {
++        ecpp_gc_phase1(av, &sqrtlist, &Dmbatch, t+7);
++        avgc = avma;
++      }
+     }
+ 
+     /* We have exhausted disclist and there are no card. to be factored */
+@@ -1185,6 +1234,11 @@
+       if (expi(q) < stopat) z = gen_1; /* q is prime; sentinel */
+       else
+       {
++        /* Free this level before going down. Dmqlist is kept for the case
++         * the downrun fails, sqrtlist and Dmq for mkNDmqg on success.
++         * Dmbatch is rebuilt at the start of the next round. */
++        (void)gc_all(av, 2, &sqrtlist, &Dmqlist);
++        Dmq = gel(Dmqlist,j); q = gel(Dmq,3);
+         z = N_downrun(q, param, worker, X0, depth, persevere_next, stopat);
+         if (!z) {
+           dbg_mode() { char o = persevere? '<': '[', c = persevere? '>': ']';
