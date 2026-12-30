@@ -17,6 +17,8 @@ This repository contains:
 - an **independent verifier** (`tools/ecpp_verify.py`, plain Python, no PARI) for
   the certificates PARI produces.
 
+![Workflow: build the patched PARI, run the proof in checkpointed stages, verify the certificate in two independent ways](docs/images/proof-workflow.svg)
+
 ## Status
 
 - **Unpatched PARI 2.19.1 does not finish on this number.** With a 12 GB stack
